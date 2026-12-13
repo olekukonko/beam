@@ -1,7 +1,6 @@
 package beam
 
 import (
-	"errors"
 	"net/http"
 	"runtime"
 	"strings"
@@ -68,21 +67,6 @@ func cloneSlice(s []string) []string {
 	return newSlice
 }
 */
-
-// checkErrors inspects a slice of errors for non-nil and hidden errors.
-// It checks if any errors are non-nil and if any are marked as ErrHidden.
-// Returns two booleans: whether non-nil errors exist and whether any are hidden.
-func checkErrors(errs ...error) (hasNonNil, hasHidden bool) {
-	for _, err := range errs {
-		if err != nil {
-			hasNonNil = true
-			if errors.Is(err, ErrHidden) {
-				hasHidden = true
-			}
-		}
-	}
-	return hasNonNil, hasHidden
-}
 
 // isFrameworkFrame checks if a stack frame belongs to a framework package.
 // It matches the file path or function name against known framework patterns.

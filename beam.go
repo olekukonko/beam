@@ -193,21 +193,12 @@ func putResponse(r *Response) {
 	r.Title = ""
 	r.Message = ""
 	r.Info = EmptyStruct{}
-	r.Data = make([]any, 0)
-	for k := range r.Meta {
-		delete(r.Meta, k)
-	}
+	r.Data = nil
+	clear(r.Meta)
 	r.Tags = r.Tags[:0]
+	r.Actions = r.Actions[:0]
 	r.Errors = r.Errors[:0]
 	responsePool.Put(r)
-}
-
-// streamBufferPool manages a sync.Pool for reusing byte slices in streaming operations.
-// It provides buffers with an initial 4KB capacity to reduce memory allocations.
-var streamBufferPool = sync.Pool{
-	New: func() interface{} {
-		return make([]byte, 0, 4096) // Initial capacity of 4KB
-	},
 }
 
 // fatalError wraps an error to mark it for fatal handling.
@@ -243,18 +234,18 @@ type maskedError struct {
 }
 
 // Error returns a redacted version of the original error message.
-// Shows up to 4 characters of the original message (or fewer for short messages) followed by "[REDACTED]".
+// Shows up to 4 runes of the original message (or fewer for short messages)
+// followed by "[REDACTED]". Truncating by runes avoids splitting a multibyte
+// UTF-8 sequence into invalid text.
 func (m maskedError) Error() string {
 	originalMsg := m.original.Error()
 	if len(originalMsg) == 0 {
 		return "[REDACTED]"
 	}
+	runes := []rune(originalMsg)
 	visibleLen := 4
-	if len(originalMsg) < visibleLen {
-		visibleLen = len(originalMsg)
+	if len(runes) < visibleLen {
+		visibleLen = len(runes)
 	}
-	if visibleLen == 0 {
-		visibleLen = 1 // Ensure at least one character for non-empty strings
-	}
-	return originalMsg[:visibleLen] + " [REDACTED]"
+	return string(runes[:visibleLen]) + " [REDACTED]"
 }

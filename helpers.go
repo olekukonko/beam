@@ -14,7 +14,7 @@ func (r *Renderer) Msg(msg string) error {
 	if r.writer == nil {
 		return errNoWriter
 	}
-	return r.WithStatus(http.StatusOK).Push(r.writer, Response{
+	return r.withDefaultStatus(http.StatusOK).Push(r.writer, Response{
 		Status:  StatusSuccessful,
 		Message: msg,
 	})
@@ -27,7 +27,7 @@ func (r *Renderer) Msgf(format string, args ...interface{}) error {
 	if r.writer == nil {
 		return errNoWriter
 	}
-	return r.WithStatus(http.StatusOK).Push(r.writer, Response{
+	return r.withDefaultStatus(http.StatusOK).Push(r.writer, Response{
 		Status:  StatusSuccessful,
 		Message: fmt.Sprintf(format, args...),
 	})
@@ -48,13 +48,14 @@ func (r *Renderer) Send(msg string, info interface{}) error {
 }
 
 // Info sends a successful HTTP response with a message and optional info data.
-// It constructs a Response with StatusSuccessful, the provided message, and info.
+// The info value is supplementary context and is written to the "info" field;
+// use Data for the primary payload.
 // Returns an error if the writer is nil or sending the response fails.
 func (r *Renderer) Info(msg string, info interface{}) error {
 	if r.writer == nil {
 		return errNoWriter
 	}
-	return r.WithStatus(http.StatusOK).Push(r.writer, Response{
+	return r.withDefaultStatus(http.StatusOK).Push(r.writer, Response{
 		Status:  StatusSuccessful,
 		Message: msg,
 		Info:    info,
@@ -62,17 +63,25 @@ func (r *Renderer) Info(msg string, info interface{}) error {
 }
 
 // Data sends a successful HTTP response with a message and optional data.
-// It constructs a Response with StatusSuccessful, the provided message, and data.
+// The payload is written to the "data" field; use Records for a payload that
+// is specifically a collection of rows/items.
 // Returns an error if the writer is nil or sending the response fails.
 func (r *Renderer) Data(msg string, data interface{}) error {
 	if r.writer == nil {
 		return errNoWriter
 	}
-	return r.WithStatus(http.StatusOK).Push(r.writer, Response{
+	return r.withDefaultStatus(http.StatusOK).Push(r.writer, Response{
 		Status:  StatusSuccessful,
 		Message: msg,
 		Data:    data,
 	})
+}
+
+// Records sends a successful HTTP response whose payload is a collection of
+// records. It is an alias for Data and writes to the same "data" field.
+// Returns an error if the writer is nil or sending the response fails.
+func (r *Renderer) Records(msg string, records interface{}) error {
+	return r.Data(msg, records)
 }
 
 // Response sends a successful HTTP response with a message, optional info, and data.
@@ -82,7 +91,7 @@ func (r *Renderer) Response(msg string, info interface{}, data interface{}) erro
 	if r.writer == nil {
 		return errNoWriter
 	}
-	return r.WithStatus(http.StatusOK).Push(r.writer, Response{
+	return r.withDefaultStatus(http.StatusOK).Push(r.writer, Response{
 		Status:  StatusSuccessful,
 		Message: msg,
 		Info:    info,
@@ -97,7 +106,7 @@ func (r *Renderer) Pending(msg string, info interface{}) error {
 	if r.writer == nil {
 		return errNoWriter
 	}
-	return r.WithStatus(http.StatusAccepted).Push(r.writer, Response{
+	return r.withDefaultStatus(defaultHTTPStatus(StatusPending)).Push(r.writer, Response{
 		Status:  StatusPending,
 		Message: msg,
 		Info:    info,
@@ -111,7 +120,7 @@ func (r *Renderer) Titled(title, msg string, info interface{}) error {
 	if r.writer == nil {
 		return errNoWriter
 	}
-	return r.WithStatus(http.StatusOK).Push(r.writer, Response{
+	return r.withDefaultStatus(http.StatusOK).Push(r.writer, Response{
 		Status:  StatusSuccessful,
 		Title:   title,
 		Message: msg,
@@ -219,7 +228,7 @@ func (r *Renderer) handleErrorResponse(message string, isInitiallyFatal bool, in
 		}
 	}
 
-	if r.showError.Enabled() {
+	if r.showErrorEnabled() {
 		resp.Errors = finalErrors
 	}
 
@@ -262,13 +271,19 @@ func (r *Renderer) handleErrorResponse(message string, isInitiallyFatal bool, in
 		r.logger.Fatal(logErr, logFields...)
 	}
 
-	statusCode := http.StatusBadRequest
+	statusCode := defaultHTTPStatus(StatusError)
 	if isEffectivelyFatal {
-		statusCode = http.StatusInternalServerError
+		statusCode = defaultHTTPStatus(StatusFatal)
+	}
+
+	// Respect an explicit WithStatus on the renderer; only apply the default
+	// error status when the caller did not choose one.
+	if finalRenderer.code == 0 {
+		finalRenderer = finalRenderer.WithStatus(statusCode)
 	}
 
 	// Use the finalRenderer which may contain the new error header.
-	return finalRenderer.WithStatus(statusCode).Push(finalRenderer.writer, *resp)
+	return finalRenderer.Push(finalRenderer.writer, *resp)
 }
 
 // processErrors filters and categorizes errors for response or logging.
@@ -302,10 +317,8 @@ func (r *Renderer) processErrors(isCalledFromFatal bool, errs ...error) (respons
 			hasHidden = true
 			processedErr = maskedError{original: err}
 		} else {
-			processedErr = errors.Unwrap(convertedErr)
-			if processedErr == nil {
-				processedErr = convertedErr
-			}
+			// Keep the full chain so wrapped context is not stripped.
+			processedErr = convertedErr
 		}
 
 		if isFatal {
@@ -315,6 +328,17 @@ func (r *Renderer) processErrors(isCalledFromFatal bool, errs ...error) (respons
 		}
 	}
 	return
+}
+
+// isFormatFlag reports whether b is a printf flag/width/precision byte
+// (e.g. '#', '+', '-', ' ', '0'-'9', '.'). Implemented without allocating a
+// string per byte, unlike strings.ContainsAny(string(b), ...).
+func isFormatFlag(b byte) bool {
+	switch b {
+	case '#', '+', '-', ' ', '.':
+		return true
+	}
+	return b >= '0' && b <= '9'
 }
 
 // formatWithSpecial formats a string with arguments, handling errors specially.
@@ -345,7 +369,7 @@ func (r *Renderer) formatWithSpecial(format string, args []interface{}) string {
 		}
 
 		verbEnd := p
-		for verbEnd < len(format) && strings.ContainsAny(string(format[verbEnd]), "#+- 0123456789.") {
+		for verbEnd < len(format) && isFormatFlag(format[verbEnd]) {
 			verbEnd++
 		}
 		if verbEnd >= len(format) {
@@ -399,4 +423,15 @@ func (r *Renderer) filterErrorsForLogging(errs []error) []error {
 		filtered = append(filtered, err)
 	}
 	return filtered
+}
+
+// withDefaultStatus applies code only when the renderer has no explicit status.
+// Helper methods use it so a preceding WithStatus call (for example
+// WithStatus(http.StatusCreated).Data(...)) is not silently overwritten by
+// their own default.
+func (r *Renderer) withDefaultStatus(code int) *Renderer {
+	if r.code != 0 {
+		return r
+	}
+	return r.WithStatus(code)
 }

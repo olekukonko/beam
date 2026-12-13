@@ -89,10 +89,11 @@ func (s System) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 // Holds configuration like content type and header settings.
 // Used to initialize Renderer with specific options.
 type Setting struct {
-	Name          string
-	ContentType   string
-	EnableHeaders bool              // Enable sending headers (default true)
-	Presets       map[string]Preset // Custom presets for content types
+	Name           string
+	ContentType    string
+	EnableHeaders  bool              // Enable sending headers (default true). False is treated as unset for compatibility; use DisableHeaders to opt out.
+	DisableHeaders bool              // Explicitly disable headers; takes precedence over EnableHeaders.
+	Presets        map[string]Preset // Custom presets for content types
 }
 
 // Preset defines a preset for custom content types.
@@ -160,6 +161,37 @@ type Action struct {
 	Required    bool                   `json:"required,omitempty"`
 }
 
+// MarshalXML implements custom XML marshaling for Action.
+// The Parameters and Headers maps are not supported by encoding/xml directly,
+// so they are normalized through the same helper used for Response.Data.
+func (a Action) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	type xmlAction struct {
+		Name        string      `xml:"name,omitempty"`
+		Description string      `xml:"description,omitempty"`
+		Method      string      `xml:"method,omitempty"`
+		Href        string      `xml:"href,omitempty"`
+		Parameters  interface{} `xml:"parameters,omitempty"`
+		Headers     interface{} `xml:"headers,omitempty"`
+		Required    bool        `xml:"required,omitempty"`
+	}
+	var params, headers interface{}
+	if len(a.Parameters) > 0 {
+		params = xmlFriendly(a.Parameters)
+	}
+	if len(a.Headers) > 0 {
+		headers = xmlFriendly(a.Headers)
+	}
+	return e.EncodeElement(xmlAction{
+		Name:        a.Name,
+		Description: a.Description,
+		Method:      a.Method,
+		Href:        a.Href,
+		Parameters:  params,
+		Headers:     headers,
+		Required:    a.Required,
+	}, start)
+}
+
 // ErrorList is a custom type for a list of errors that implements JSON marshalling.
 // Represents a slice of errors for response serialization.
 // Used in Response to include multiple errors.
@@ -191,6 +223,31 @@ func (el *ErrorList) UnmarshalJSON(data []byte) error {
 		(*el)[i] = errors.New(s)
 	}
 	return nil
+}
+
+// MarshalXML implements custom XML marshaling for ErrorList.
+// Emits one <error> element per non-nil error inside the enclosing field
+// element (normally <errors>). Without this, encoding/xml serialized each
+// error interface value as an empty element and dropped the messages.
+func (el ErrorList) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	if len(el) == 0 {
+		return nil
+	}
+	if start.Name.Local == "" {
+		start.Name.Local = "errors"
+	}
+	if err := e.EncodeToken(start); err != nil {
+		return err
+	}
+	for _, err := range el {
+		if err == nil {
+			continue
+		}
+		if err := e.EncodeElement(err.Error(), xml.StartElement{Name: xml.Name{Local: "error"}}); err != nil {
+			return err
+		}
+	}
+	return e.EncodeToken(start.End())
 }
 
 // -----------------------------------------------------------------------------
@@ -233,17 +290,21 @@ func (cm *CallbackManager) AddCallback(cb ...func(data CallbackData)) *CallbackM
 // Takes ID, status, message, and optional error for callbacks.
 // Executes each callback with constructed CallbackData.
 func (cm *CallbackManager) Trigger(id, status, msg string, err error) {
-	if len(cm.callbacks) == 0 {
-		return
-	}
-	data := CallbackData{
+	cm.TriggerData(CallbackData{
 		ID:      id,
 		Status:  status,
 		Message: msg,
 		Err:     err,
+	})
+}
+
+// TriggerData calls all registered callbacks with the provided data.
+func (cm *CallbackManager) TriggerData(data CallbackData) {
+	if len(cm.callbacks) == 0 {
+		return
 	}
-	if err != nil {
-		data.Output = err.Error()
+	if data.Err != nil && data.Output == "" {
+		data.Output = data.Err.Error()
 	}
 	for _, cb := range cm.callbacks {
 		cb(data)

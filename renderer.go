@@ -1,7 +1,6 @@
 package beam
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -11,11 +10,12 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"mime"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HugoSmits86/nativewebp"
@@ -27,7 +27,6 @@ import (
 // Thread-safe through immutable cloning for concurrent modifications.
 type Renderer struct {
 	s            Setting
-	name         string
 	code         int
 	meta         map[string]interface{}
 	tags         []string
@@ -42,17 +41,15 @@ type Renderer struct {
 	callbacks    *CallbackManager
 	contentType  string // Current content type (e.g., "application/json")
 	errorFilters ErrorFilterSet
-	logger       Logger              // Optional logger
-	writer       Writer              // Default writer
-	httpWriter   http.ResponseWriter // Concrete HTTP writer, if applicable
-	finalizer    Finalizer           // Error finalizer
-	system       System              // System metadata configuration
-	mu           sync.RWMutex
+	logger       Logger    // Optional logger
+	writer       Writer    // Default writer
+	finalizer    Finalizer // Error finalizer
+	system       System    // System metadata configuration
 
 	showSystem     SystemShow
 	errorHeaderKey string
-	generateID     State // Enable automatic ID generation
-	showError      State
+	generateID     State         // Enable automatic ID generation
+	showError      *atomic.Int32 // Error display state; every clone owns its holder
 }
 
 // NewRenderer creates a new Renderer with the provided settings and default content type.
@@ -100,25 +97,27 @@ func NewRenderer(s Setting) *Renderer {
 				}
 			}
 		},
-		showError:  Yes,
+		showError:  newErrorState(Yes),
 		showSystem: No,
 		generateID: No,
 	}
-	// Ensure EnableHeaders defaults to true if not set
-	if !r.s.EnableHeaders {
-		r.s.EnableHeaders = true
+	// Headers are enabled by default for backwards compatibility. A plain
+	// EnableHeaders=false cannot be distinguished from the zero value, so
+	// DisableHeaders is the explicit construction-time opt-out.
+	if s.DisableHeaders {
+		s.EnableHeaders = false
+	} else if !s.EnableHeaders {
+		s.EnableHeaders = true
 	}
+	r.s = s
 	return r
 }
 
 // WithWriter sets the default writer for the Renderer.
-// Assigns the provided Writer and sets httpWriter if applicable.
-// Returns a new Renderer with updated writer fields.
+// Assigns the provided Writer to a new Renderer copy.
+// Returns a new Renderer with the updated writer.
 func (r *Renderer) WithWriter(w Writer) *Renderer {
 	nr := r.clone()
-	if hw, ok := w.(http.ResponseWriter); ok {
-		nr.httpWriter = hw
-	}
 	nr.writer = w
 	return nr
 }
@@ -259,9 +258,6 @@ func (r *Renderer) WithMeta(key string, value interface{}) *Renderer {
 // Skips invalid pairs where key is not a string.
 // Returns a new Renderer with the updated metadata.
 func (r *Renderer) WithMetaKV(kvs ...interface{}) *Renderer {
-	if len(kvs)%2 != 0 {
-		// Optionally log or handle odd number of arguments; here we proceed but skip the last if odd.
-	}
 	nr := r.clone()
 	if nr.meta == nil {
 		nr.meta = make(map[string]interface{})
@@ -362,6 +358,10 @@ func (r *Renderer) WithFilter(efs ErrorFilterSet) *Renderer {
 // Returns a new Renderer with the updated encoders.
 func (r *Renderer) UseEncoder(e Encoder) *Renderer {
 	nr := r.clone()
+	// Copy-on-write: clone() shares the registry pointer for performance, so
+	// give this renderer its own registry before registering. This keeps the
+	// original (and any other clones) unaffected by the registration.
+	nr.encoders = r.encoders.Clone()
 	nr.encoders.Register(e)
 	return nr
 }
@@ -397,10 +397,48 @@ func (r *Renderer) WithShowSystem(show SystemShow) *Renderer {
 // Sets the State for controlling error output.
 // Returns nil as no error conditions are currently defined.
 func (r *Renderer) WithShowError(show State) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.showError = show
+	if r.showError == nil {
+		r.showError = newErrorState(show)
+		return nil
+	}
+	r.showError.Store(int32(show))
 	return nil
+}
+
+// newErrorState allocates an atomic holder for the error-display State.
+func newErrorState(s State) *atomic.Int32 {
+	a := new(atomic.Int32)
+	a.Store(int32(s))
+	return a
+}
+
+// showErrorEnabled reports whether error details should be included in responses.
+// It is safe for concurrent use and tolerates a nil state (defaults to enabled).
+func (r *Renderer) showErrorEnabled() bool {
+	if r.showError == nil {
+		return true
+	}
+	return State(r.showError.Load()) == Yes
+}
+
+// defaultHTTPStatus maps a Beam status string to the HTTP status code used when
+// the caller has not configured one explicitly. Keeping the mapping in one
+// place prevents Push, Warning, and the error helpers from drifting apart.
+func defaultHTTPStatus(status string) int {
+	switch status {
+	case StatusSuccessful, StatusUnknown:
+		return http.StatusOK
+	case StatusPending:
+		return http.StatusAccepted
+	case StatusError, StatusWarning:
+		return http.StatusBadRequest
+	case StatusFatal:
+		return http.StatusInternalServerError
+	default:
+		// Custom statuses default to 200; never return 0, which would make
+		// net/http panic on WriteHeader.
+		return http.StatusOK
+	}
 }
 
 // Push sends a structured Response using the Renderer’s configuration.
@@ -443,12 +481,16 @@ func (r *Renderer) Push(w Writer, d Response) error {
 	resp.Message = d.Message
 	resp.Info = d.Info
 	resp.Data = d.Data
-	resp.Tags = slices.Clone(nr.tags)
-	resp.Actions = slices.Clone(nr.actions)
+	resp.Tags = slices.Concat(nr.tags, d.Tags)
+	resp.Actions = slices.Concat(nr.actions, d.Actions)
 	resp.Errors = d.Errors
 
 	if resp.Status == Empty {
 		resp.Status = StatusSuccessful
+	}
+	// Fall back to the renderer-configured title when the caller did not set one.
+	if resp.Title == Empty {
+		resp.Title = nr.title
 	}
 	if resp.Title == Empty && resp.Status == StatusError {
 		resp.Title = "error"
@@ -456,24 +498,20 @@ func (r *Renderer) Push(w Writer, d Response) error {
 
 	// Set default status codes if not already defined.
 	if nr.code == 0 {
-		switch resp.Status {
-		case StatusSuccessful:
-			nr.code = http.StatusOK
-		case StatusPending:
-			nr.code = http.StatusAccepted
-		case StatusError:
-			nr.code = http.StatusBadRequest
-		case StatusFatal:
-			nr.code = http.StatusInternalServerError
-		}
+		nr.code = defaultHTTPStatus(resp.Status)
 	}
 
-	// Merge metadata from Renderer to Response.
-	if len(nr.meta) > 0 {
+	// Merge metadata from the Renderer and the Response. Response keys win on
+	// conflict. Copy entries instead of assigning d.Meta: resp.Meta is pooled
+	// and is cleared by putResponse, which must never clear the caller's map.
+	if len(nr.meta) > 0 || len(d.Meta) > 0 {
 		if resp.Meta == nil {
 			resp.Meta = make(map[string]interface{})
 		}
 		for k, v := range nr.meta {
+			resp.Meta[k] = v
+		}
+		for k, v := range d.Meta {
 			resp.Meta[k] = v
 		}
 	}
@@ -546,7 +584,7 @@ func (r *Renderer) Push(w Writer, d Response) error {
 		return wrapped
 	}
 
-	nr.triggerCallbacks(nr.id, resp.Status, resp.Message, nil)
+	nr.triggerCallbacks(nr.id, resp.Status, resp.Message, nil, CallbackData{Title: resp.Title, Tags: resp.Tags})
 	return nil
 }
 
@@ -708,9 +746,6 @@ func (r *Renderer) Stream(callback func(*Renderer) (interface{}, error)) error {
 		return wrapped
 	}
 
-	buf := streamBufferPool.Get().([]byte)
-	defer streamBufferPool.Put(buf[:0])
-
 	for {
 		data, err := callback(nr)
 		if err != nil {
@@ -767,7 +802,7 @@ func (r *Renderer) Relay(data interface{}) error {
 		nr.id = "req-" + string(buf[:n])
 	}
 	if nr.code == 0 {
-		nr.code = http.StatusOK // Default for Dump
+		nr.code = http.StatusOK // Default for Relay
 	}
 
 	var bytesData []byte
@@ -777,7 +812,7 @@ func (r *Renderer) Relay(data interface{}) error {
 	case []byte:
 		bytesData = v
 	default:
-		err := errors.New("unsupported data type for Dump; must be string or []byte")
+		err := errors.New("unsupported data type for Relay; must be string or []byte")
 		wrapped := errors.Join(err, errEncodingFailed) // Reuse existing error if appropriate
 		nr.triggerCallbacks(nr.id, StatusFatal, wrapped.Error(), wrapped)
 		if nr.finalizer != nil {
@@ -805,7 +840,7 @@ func (r *Renderer) Relay(data interface{}) error {
 		return wrapped
 	}
 
-	nr.triggerCallbacks(nr.id, StatusSuccessful, "Dumped data sent", nil)
+	nr.triggerCallbacks(nr.id, StatusSuccessful, "Relayed data sent", nil)
 	return nil
 }
 
@@ -912,7 +947,8 @@ func (r *Renderer) Image(contentType string, img image.Image) error {
 		nr.code = http.StatusOK // Default for Image
 	}
 
-	buf := bytes.NewBuffer(make([]byte, 0, 4096))
+	buf := getBuffer()
+	defer putBuffer(buf)
 	switch contentType {
 	case ContentTypePNG:
 		if err := png.Encode(buf, img); err != nil {
@@ -982,7 +1018,7 @@ func (r *Renderer) Warning(errs ...error) error {
 	resp.Errors = filteredErrs
 	resp.Message = "A warning occurred" // Default message
 
-	return r.WithStatus(http.StatusBadRequest).Push(r.writer, *resp)
+	return r.withDefaultStatus(defaultHTTPStatus(StatusWarning)).Push(r.writer, *resp)
 }
 
 // Warningf sends a warning response with a formatted message and errors.
@@ -1001,9 +1037,7 @@ func (r *Renderer) Warningf(format string, args ...interface{}) error {
 
 	// Prepare format args (replace %w with %v)
 	formatArgs := make([]interface{}, len(args))
-	for i, arg := range args {
-		formatArgs[i] = arg
-	}
+	copy(formatArgs, args)
 
 	resp := getResponse()
 	defer putResponse(resp)
@@ -1017,7 +1051,7 @@ func (r *Renderer) Warningf(format string, args ...interface{}) error {
 		resp.Message = format
 	}
 
-	return r.WithStatus(http.StatusBadRequest).Push(r.writer, *resp)
+	return r.withDefaultStatus(defaultHTTPStatus(StatusWarning)).Push(r.writer, *resp)
 }
 
 // Log logs an error if not filtered and a logger is present.
@@ -1101,6 +1135,20 @@ func (r *Renderer) Request(req *http.Request, v interface{}) error {
 	return nil
 }
 
+// requestMediaType returns the lower-cased media type from the request's
+// Content-Type header, ignoring parameters such as charset. It returns an
+// empty string when the header is missing or malformed.
+func requestMediaType(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	mt, _, err := mime.ParseMediaType(req.Header.Get(HeaderContentType))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(mt)
+}
+
 // JSON reads and parses a JSON request body into the provided value.
 // Verifies the Content-Type is JSON and delegates to Request.
 // Returns an error if the request is nil, content type is invalid, or parsing fails.
@@ -1109,9 +1157,9 @@ func (r *Renderer) JSON(req *http.Request, v interface{}) error {
 		return hauler.ErrNilRequest
 	}
 
-	// Ensure content type is JSON
-	ct := req.Header.Get("Content-Type")
-	if !strings.Contains(ct, hauler.ContentTypeJSON) {
+	// Ensure content type is JSON. mime.ParseMediaType accepts parameters
+	// such as "; charset=utf-8" while still rejecting unrelated types.
+	if mt := requestMediaType(req); mt != hauler.ContentTypeJSON {
 		return fmt.Errorf("%w: expected JSON content type", hauler.ErrUnsupportedContentType)
 	}
 
@@ -1127,9 +1175,8 @@ func (r *Renderer) XML(req *http.Request, v interface{}) error {
 	}
 
 	// Ensure content type is XML
-	ct := req.Header.Get("Content-Type")
-	if !strings.Contains(ct, hauler.ContentTypeXML) &&
-		!strings.Contains(ct, "text/xml") {
+	mt := requestMediaType(req)
+	if mt != hauler.ContentTypeXML && mt != "text/xml" {
 		return fmt.Errorf("%w: expected XML content type", hauler.ErrUnsupportedContentType)
 	}
 
@@ -1145,9 +1192,7 @@ func (r *Renderer) MsgPack(req *http.Request, v interface{}) error {
 	}
 
 	// Ensure content type is MsgPack
-	ct := req.Header.Get("Content-Type")
-	if !strings.Contains(ct, hauler.ContentTypeMsgPack) &&
-		!strings.Contains(ct, "application/msgpack") {
+	if mt := requestMediaType(req); mt != hauler.ContentTypeMsgPack {
 		return fmt.Errorf("%w: expected MsgPack content type", hauler.ErrUnsupportedContentType)
 	}
 
@@ -1163,8 +1208,7 @@ func (r *Renderer) Form(req *http.Request, v interface{}) error {
 	}
 
 	// Ensure content type is form data
-	ct := req.Header.Get("Content-Type")
-	if ct != hauler.ContentTypeFormURLEncoded {
+	if mt := requestMediaType(req); mt != hauler.ContentTypeFormURLEncoded {
 		return fmt.Errorf("%w: expected form-urlencoded content type", hauler.ErrUnsupportedContentType)
 	}
 
@@ -1178,6 +1222,12 @@ func (r *Renderer) Form(req *http.Request, v interface{}) error {
 // Returns a new Renderer instance for thread-safe modifications.
 func (r *Renderer) clone() *Renderer {
 	newRenderer := *r
+	// Give each clone its own error state, reading it atomically.
+	if r.showError != nil {
+		newRenderer.showError = newErrorState(State(r.showError.Load()))
+	} else {
+		newRenderer.showError = newErrorState(Yes)
+	}
 	newRenderer.meta = cloneMap(r.meta)
 	newRenderer.tags = slices.Clone(r.tags)
 	newRenderer.actions = slices.Clone(r.actions)
@@ -1237,14 +1287,10 @@ func (r *Renderer) applyCommonHeaders(w Writer, contentType string) error {
 				}
 			}
 		}
-		// If httpWriter is set, use it directly to avoid type assertion.
-		if r.httpWriter != nil {
-			for key, values := range r.header {
-				for _, value := range values {
-					r.httpWriter.Header().Add(key, value)
-				}
-			}
-		} else if hw, ok := w.(http.ResponseWriter); ok {
+		// Write headers only to the writer that will receive the body. If the
+		// writer is not an http.ResponseWriter, there is nowhere to apply HTTP
+		// headers; the protocol handles the status separately.
+		if hw, ok := w.(http.ResponseWriter); ok {
 			for key, values := range r.header {
 				for _, value := range values {
 					hw.Header().Add(key, value)
@@ -1256,10 +1302,21 @@ func (r *Renderer) applyCommonHeaders(w Writer, contentType string) error {
 }
 
 // triggerCallbacks invokes registered callbacks and logs errors if needed.
-// Triggers callbacks with the provided ID, status, message, and error.
+// Triggers callbacks with the provided ID, status, message, and error. The
+// optional CallbackData supplies extra metadata such as Title and Tags.
 // Logs errors via the Renderer’s logger if present; no return value.
-func (r *Renderer) triggerCallbacks(id, status, msg string, err error) {
-	r.callbacks.Trigger(id, status, msg, err)
+func (r *Renderer) triggerCallbacks(id, status, msg string, err error, extra ...CallbackData) {
+	data := CallbackData{
+		ID:      id,
+		Status:  status,
+		Message: msg,
+		Err:     err,
+	}
+	if len(extra) > 0 {
+		data.Title = extra[0].Title
+		data.Tags = extra[0].Tags
+	}
+	r.callbacks.TriggerData(data)
 	if err != nil && r.logger != nil {
 		r.logger.Error(err)
 	}

@@ -1,0 +1,469 @@
+package beam
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/olekukonko/beam/hauler"
+)
+
+// TestProcessErrorsPreservesChain ensures processErrors no longer strips one
+// layer of user context from wrapped errors.
+func TestProcessErrorsPreservesChain(t *testing.T) {
+	tests := []struct {
+		name       string
+		send       func(*Renderer) error
+		wantStatus int
+		wantError  string
+	}{
+		{
+			name:       "non-fatal wrapped",
+			send:       func(r *Renderer) error { return r.Error(fmt.Errorf("db: %w", io.EOF)) },
+			wantStatus: http.StatusBadRequest,
+			wantError:  "db: EOF",
+		},
+		{
+			name:       "fatal wrapped",
+			send:       func(r *Renderer) error { return r.Fatal(fmt.Errorf("db: %w", io.EOF)) },
+			wantStatus: http.StatusInternalServerError,
+			wantError:  "db: EOF",
+		},
+		{
+			name: "fatal marker with context",
+			send: func(r *Renderer) error {
+				return r.Error(fmt.Errorf("query failed: %w", ToFatal(io.EOF)))
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantError:  "query failed: EOF",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			r := NewRenderer(Setting{Name: "t"}).WithWriter(rec)
+			if err := tc.send(r); err != nil {
+				t.Fatalf("send failed: %v", err)
+			}
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			var resp Response
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if len(resp.Errors) != 1 {
+				t.Fatalf("errors = %v, want one entry", resp.Errors)
+			}
+			if got := resp.Errors[0].Error(); got != tc.wantError {
+				t.Fatalf("error = %q, want %q", got, tc.wantError)
+			}
+		})
+	}
+}
+
+// TestPushHonorsResponseFields ensures Response.Meta/Tags/Actions are used,
+// are merged with the renderer configuration, and never mutated by pooling.
+func TestPushHonorsResponseFields(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := NewRenderer(Setting{Name: "t"}).
+		WithWriter(rec).
+		WithMeta("shared", "renderer").
+		WithMeta("renderer-only", "r").
+		WithTag("renderer-tag").
+		WithAction(Action{Name: "renderer-action"})
+
+	in := Response{
+		Status: StatusSuccessful,
+		Meta: map[string]interface{}{
+			"shared":        "response",
+			"response-only": "x",
+		},
+		Tags:    []string{"response-tag"},
+		Actions: []Action{{Name: "response-action"}},
+	}
+	if err := r.Push(rec, in); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+
+	var got Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.Meta["shared"] != "response" {
+		t.Fatalf("meta shared = %v, want response value", got.Meta["shared"])
+	}
+	if got.Meta["renderer-only"] != "r" || got.Meta["response-only"] != "x" {
+		t.Fatalf("meta not merged: %v", got.Meta)
+	}
+	if len(got.Tags) != 2 || got.Tags[0] != "renderer-tag" || got.Tags[1] != "response-tag" {
+		t.Fatalf("tags = %v, want [renderer-tag response-tag]", got.Tags)
+	}
+	if len(got.Actions) != 2 || got.Actions[0].Name != "renderer-action" || got.Actions[1].Name != "response-action" {
+		t.Fatalf("actions = %v, want both actions", got.Actions)
+	}
+
+	// The pooled response is cleared by putResponse; the caller's values must
+	// survive that reset.
+	if in.Meta["shared"] != "response" || in.Meta["response-only"] != "x" {
+		t.Fatalf("caller meta was mutated: %v", in.Meta)
+	}
+	if len(in.Tags) != 1 || in.Tags[0] != "response-tag" {
+		t.Fatalf("caller tags were mutated: %v", in.Tags)
+	}
+	if len(in.Actions) != 1 || in.Actions[0].Name != "response-action" {
+		t.Fatalf("caller actions were mutated: %v", in.Actions)
+	}
+}
+
+// TestHelpersPreserveExplicitStatus ensures helper methods do not overwrite a
+// status configured with WithStatus.
+func TestHelpersPreserveExplicitStatus(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		call   func(*Renderer) error
+	}{
+		{"Data", http.StatusCreated, func(r *Renderer) error { return r.Data("x", 1) }},
+		{"Msg", http.StatusCreated, func(r *Renderer) error { return r.Msg("x") }},
+		{"Pending", http.StatusCreated, func(r *Renderer) error { return r.Pending("x", nil) }},
+		{"Error", http.StatusUnprocessableEntity, func(r *Renderer) error { return r.Error(errors.New("x")) }},
+		{"Warning", http.StatusUnprocessableEntity, func(r *Renderer) error { return r.Warning(errors.New("x")) }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			r := NewRenderer(Setting{Name: "t"}).WithWriter(rec).WithStatus(tc.status)
+			if err := tc.call(r); err != nil {
+				t.Fatalf("call failed: %v", err)
+			}
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.status)
+			}
+		})
+	}
+}
+
+// TestXMLResponseShapes covers errors, map payloads, nested metadata, actions,
+// and deterministic map ordering.
+func TestXMLResponseShapes(t *testing.T) {
+	t.Run("errors", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		r := NewRenderer(Setting{Name: "t", ContentType: ContentTypeXML}).WithWriter(rec)
+		if err := r.Error(errors.New("boom")); err != nil {
+			t.Fatalf("error call failed: %v", err)
+		}
+		out := rec.Body.String()
+		if !strings.Contains(out, "<errors><error>boom</error></errors>") {
+			t.Fatalf("errors missing or malformed: %s", out)
+		}
+	})
+
+	t.Run("map payload", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		r := NewRenderer(Setting{Name: "t", ContentType: ContentTypeXML}).WithWriter(rec)
+		if err := r.Data("ok", map[string]interface{}{"b": 2, "a": 1}); err != nil {
+			t.Fatalf("data call failed: %v", err)
+		}
+		out := rec.Body.String()
+		if !strings.Contains(out, "<data><a>1</a><b>2</b></data>") {
+			t.Fatalf("map payload not encoded deterministically: %s", out)
+		}
+	})
+
+	t.Run("nested meta", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		r := NewRenderer(Setting{Name: "t", ContentType: ContentTypeXML}).
+			WithWriter(rec).
+			WithMeta("nested", map[string]interface{}{"a": 1}).
+			WithMeta("plain", "x")
+		if err := r.Msg("ok"); err != nil {
+			t.Fatalf("msg call failed: %v", err)
+		}
+		out := rec.Body.String()
+		if !strings.Contains(out, "<meta><nested><a>1</a></nested><plain>x</plain></meta>") {
+			t.Fatalf("nested meta malformed: %s", out)
+		}
+	})
+
+	t.Run("actions", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		r := NewRenderer(Setting{Name: "t", ContentType: ContentTypeXML}).WithWriter(rec)
+		err := r.WithAction(Action{
+			Name:       "view",
+			Method:     "GET",
+			Href:       "/users/1",
+			Parameters: map[string]interface{}{"id": 1},
+			Headers:    map[string]string{"X-Token": "y"},
+		}).Msg("ok")
+		if err != nil {
+			t.Fatalf("action call failed: %v", err)
+		}
+		out := rec.Body.String()
+		if !strings.Contains(out, "<actions><name>view</name>") ||
+			!strings.Contains(out, "<parameters><id>1</id></parameters>") ||
+			!strings.Contains(out, "<headers><X-Token>y</X-Token></headers>") {
+			t.Fatalf("actions malformed: %s", out)
+		}
+	})
+
+	t.Run("top-level map deterministic", func(t *testing.T) {
+		enc := &XMLEncoder{}
+		first, err := enc.Marshal(map[string]interface{}{"b": 2, "a": 1})
+		if err != nil {
+			t.Fatalf("marshal failed: %v", err)
+		}
+		second, err := enc.Marshal(map[string]interface{}{"a": 1, "b": 2})
+		if err != nil {
+			t.Fatalf("marshal failed: %v", err)
+		}
+		if string(first) != string(second) || !strings.Contains(string(first), "<a>1</a><b>2</b>") {
+			t.Fatalf("non-deterministic output: %q vs %q", first, second)
+		}
+	})
+}
+
+// TestRecordsAlias verifies that Records is a semantic alias for Data and does
+// not introduce a separate "records" wire field.
+func TestRecordsAlias(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := NewRenderer(Setting{Name: "t"}).WithWriter(rec)
+	if err := r.Records("ok", []map[string]interface{}{{"id": 1}}); err != nil {
+		t.Fatalf("records call failed: %v", err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if _, ok := raw["data"]; !ok {
+		t.Fatalf("missing data field: %s", rec.Body.String())
+	}
+	if _, ok := raw["records"]; ok {
+		t.Fatalf("unexpected records field: %s", rec.Body.String())
+	}
+}
+
+// TestHeaderTargetWriter ensures headers follow the writer passed to Push
+// instead of a stale default HTTP writer.
+func TestHeaderTargetWriter(t *testing.T) {
+	defaultRec := httptest.NewRecorder()
+	targetRec := httptest.NewRecorder()
+	r := NewRenderer(Setting{Name: "t"}).WithWriter(defaultRec)
+
+	if err := r.Push(targetRec, Response{Status: StatusSuccessful, Message: "x"}); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+	if got := targetRec.Header().Get(HeaderContentType); got != ContentTypeJSON {
+		t.Fatalf("target content type = %q, want %q", got, ContentTypeJSON)
+	}
+	if got := defaultRec.Header().Get(HeaderContentType); got != "" {
+		t.Fatalf("default writer unexpectedly received content type %q", got)
+	}
+	if targetRec.Code != http.StatusOK {
+		t.Fatalf("target status = %d, want 200", targetRec.Code)
+	}
+	if defaultRec.Body.Len() != 0 {
+		t.Fatalf("default writer unexpectedly received body %q", defaultRec.Body.String())
+	}
+}
+
+// TestMaskedErrorUTF8 ensures redaction truncates by runes, not bytes.
+func TestMaskedErrorUTF8(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"ascii", "abcdef", "abcd [REDACTED]"},
+		{"short", "abc", "abc [REDACTED]"},
+		{"empty", "", "[REDACTED]"},
+		{"multibyte", "日本語テスト", "日本語テ [REDACTED]"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := maskedError{original: errors.New(tc.in)}.Error()
+			if got != tc.want {
+				t.Fatalf("masked = %q, want %q", got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("masked value is not valid UTF-8: %q", got)
+			}
+		})
+	}
+}
+
+// TestDisableHeaders verifies the explicit construction-time opt-out.
+func TestDisableHeaders(t *testing.T) {
+	if r := NewRenderer(Setting{}); !r.s.EnableHeaders {
+		t.Fatal("headers should be enabled by default")
+	}
+	if r := NewRenderer(Setting{DisableHeaders: true}); r.s.EnableHeaders {
+		t.Fatal("DisableHeaders should turn headers off")
+	}
+	if r := NewRenderer(Setting{EnableHeaders: true}); !r.s.EnableHeaders {
+		t.Fatal("EnableHeaders should keep headers on")
+	}
+}
+
+// TestShowErrorIsolation ensures WithShowError no longer leaks into renderers
+// derived from the receiver.
+func TestShowErrorIsolation(t *testing.T) {
+	base := NewRenderer(Setting{Name: "t"})
+	child := base.WithWriter(httptest.NewRecorder())
+
+	if err := child.WithShowError(No); err != nil {
+		t.Fatalf("WithShowError failed: %v", err)
+	}
+	if !base.showErrorEnabled() {
+		t.Fatal("base renderer was affected by child.WithShowError")
+	}
+	if child.showErrorEnabled() {
+		t.Fatal("child renderer did not record its own state")
+	}
+
+	// Changing the base must not retroactively affect an existing child.
+	if err := base.WithShowError(No); err != nil {
+		t.Fatalf("WithShowError failed: %v", err)
+	}
+	if child.showErrorEnabled() {
+		t.Fatal("existing child changed after base.WithShowError")
+	}
+
+	// A new clone inherits the current base state.
+	inherited := base.WithWriter(httptest.NewRecorder())
+	if inherited.showErrorEnabled() {
+		t.Fatal("new clone did not inherit the base state")
+	}
+
+	// Toggling the base back on must still leave the old child and the earlier
+	// snapshot alone.
+	if err := base.WithShowError(Yes); err != nil {
+		t.Fatalf("WithShowError failed: %v", err)
+	}
+	if !base.showErrorEnabled() {
+		t.Fatal("base state was not restored")
+	}
+	if inherited.showErrorEnabled() {
+		t.Fatal("earlier clone changed after base.WithShowError")
+	}
+	if child.showErrorEnabled() {
+		t.Fatal("existing child changed after second base.WithShowError")
+	}
+	restored := base.WithWriter(httptest.NewRecorder())
+	if !restored.showErrorEnabled() {
+		t.Fatal("new clone did not inherit the restored base state")
+	}
+}
+
+// TestContentTypeParameters ensures request parsers accept media type
+// parameters and reject unrelated types.
+func TestContentTypeParameters(t *testing.T) {
+	r := NewRenderer(Setting{Name: "t"})
+
+	t.Run("json charset", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1}`))
+		req.Header.Set(HeaderContentType, "application/json; charset=utf-8")
+		var v map[string]interface{}
+		if err := r.JSON(req, &v); err != nil {
+			t.Fatalf("JSON rejected charset parameter: %v", err)
+		}
+		if v["a"] != float64(1) {
+			t.Fatalf("unexpected body: %v", v)
+		}
+	})
+
+	t.Run("xml charset", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`<root><a>1</a></root>`))
+		req.Header.Set(HeaderContentType, "text/xml; charset=utf-8")
+		var v struct {
+			A int `xml:"a"`
+		}
+		if err := r.XML(req, &v); err != nil {
+			t.Fatalf("XML rejected charset parameter: %v", err)
+		}
+		if v.A != 1 {
+			t.Fatalf("unexpected body: %+v", v)
+		}
+	})
+
+	t.Run("form charset", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("a=b"))
+		req.Header.Set(HeaderContentType, "application/x-www-form-urlencoded; charset=utf-8")
+		var v map[string]string
+		if err := r.Form(req, &v); err != nil {
+			t.Fatalf("Form rejected charset parameter: %v", err)
+		}
+		if v["a"] != "b" {
+			t.Fatalf("unexpected body: %v", v)
+		}
+	})
+
+	t.Run("json case insensitive", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":2}`))
+		req.Header.Set(HeaderContentType, "Application/JSON; Charset=UTF-8")
+		var v map[string]interface{}
+		if err := r.JSON(req, &v); err != nil {
+			t.Fatalf("JSON rejected case-insensitive media type: %v", err)
+		}
+		if v["a"] != float64(2) {
+			t.Fatalf("unexpected body: %v", v)
+		}
+	})
+
+	t.Run("unrelated json type", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+		req.Header.Set(HeaderContentType, "application/json-patch+json")
+		var v map[string]interface{}
+		err := r.JSON(req, &v)
+		if !errors.Is(err, hauler.ErrUnsupportedContentType) {
+			t.Fatalf("error = %v, want unsupported content type", err)
+		}
+	})
+}
+
+// TestDefaultHTTPStatus locks down the single status mapping table.
+func TestDefaultHTTPStatus(t *testing.T) {
+	tests := map[string]int{
+		StatusSuccessful: http.StatusOK,
+		StatusUnknown:    http.StatusOK,
+		StatusPending:    http.StatusAccepted,
+		StatusError:      http.StatusBadRequest,
+		StatusWarning:    http.StatusBadRequest,
+		StatusFatal:      http.StatusInternalServerError,
+		"custom":         http.StatusOK,
+	}
+	for status, want := range tests {
+		if got := defaultHTTPStatus(status); got != want {
+			t.Errorf("defaultHTTPStatus(%q) = %d, want %d", status, got, want)
+		}
+	}
+}
+
+// TestCallbackMetadata ensures Title and Tags reach registered callbacks.
+func TestCallbackMetadata(t *testing.T) {
+	var got CallbackData
+	rec := httptest.NewRecorder()
+	r := NewRenderer(Setting{Name: "t"}).
+		WithWriter(rec).
+		WithTitle("MyTitle").
+		WithTag("alpha", "beta").
+		WithCallback(func(data CallbackData) { got = data })
+
+	if err := r.Data("ok", 1); err != nil {
+		t.Fatalf("data call failed: %v", err)
+	}
+	if got.Title != "MyTitle" {
+		t.Fatalf("callback title = %q, want MyTitle", got.Title)
+	}
+	if len(got.Tags) != 2 || got.Tags[0] != "alpha" || got.Tags[1] != "beta" {
+		t.Fatalf("callback tags = %v, want [alpha beta]", got.Tags)
+	}
+}

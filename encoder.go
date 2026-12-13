@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
+	"sort"
 	"strconv"
 	"sync"
 
@@ -108,6 +110,18 @@ func (er *EncoderRegistry) Register(e Encoder) {
 	er.mu.Lock()
 	defer er.mu.Unlock()
 	er.encoders[e.ContentType()] = e
+}
+
+// Clone returns a shallow copy of the registry with its own encoder map,
+// so registering a custom encoder on the copy does not affect the original.
+func (er *EncoderRegistry) Clone() *EncoderRegistry {
+	er.mu.RLock()
+	defer er.mu.RUnlock()
+	newEncoders := make(map[string]Encoder, len(er.encoders))
+	for k, v := range er.encoders {
+		newEncoders[k] = v
+	}
+	return &EncoderRegistry{encoders: newEncoders}
 }
 
 // Get retrieves an encoder by content type.
@@ -385,33 +399,143 @@ func (e *XMLEncoder) Marshal(v interface{}) ([]byte, error) {
 	return data, nil
 }
 
+// xmlMapValue adapts a map with string keys for encoding/xml, which does not
+// support maps natively. Keys are emitted in sorted order so output is stable.
+type xmlMapValue map[string]interface{}
+
+func (m xmlMapValue) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	if start.Name.Local == "" {
+		start.Name.Local = "map"
+	}
+	if err := e.EncodeToken(start); err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if err := encodeXMLValue(e, xml.StartElement{Name: xml.Name{Local: k}}, m[k]); err != nil {
+			return err
+		}
+	}
+	return e.EncodeToken(start.End())
+}
+
+// xmlSliceValue adapts a slice/array for encoding/xml while preserving the
+// repeated-element shape that encoding/xml uses for slice fields. It also lets
+// maps nested inside a slice be encoded via xmlMapValue.
+type xmlSliceValue []interface{}
+
+func (s xmlSliceValue) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	for _, v := range s {
+		if err := encodeXMLValue(e, start, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// xmlFriendly converts maps and slices into XML-marshalable adapters.
+// encoding/xml cannot marshal maps and produces incorrect nested output for
+// maps stored in interface fields, so Data/Info/Meta are normalized first.
+func xmlFriendly(v interface{}) interface{} {
+	if v == nil {
+		return nil
+	}
+	if err, ok := v.(error); ok {
+		return err.Error()
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.Type().Key().Kind() != reflect.String {
+			return v
+		}
+		m := make(map[string]interface{}, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			m[iter.Key().String()] = iter.Value().Interface()
+		}
+		return xmlMapValue(m)
+	case reflect.Slice, reflect.Array:
+		// Preserve []byte behavior (binary/text data) rather than turning it
+		// into a sequence of numeric elements.
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return v
+		}
+		items := make([]interface{}, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			items[i] = rv.Index(i).Interface()
+		}
+		return xmlSliceValue(items)
+	default:
+		return v
+	}
+}
+
+// encodeXMLValue writes a single XML element named by start, recursively
+// handling maps and slices. A nil value becomes an empty element.
+func encodeXMLValue(e *xml.Encoder, start xml.StartElement, v interface{}) error {
+	switch x := xmlFriendly(v).(type) {
+	case nil:
+		if err := e.EncodeToken(start); err != nil {
+			return err
+		}
+		return e.EncodeToken(start.End())
+	case xmlMapValue:
+		return x.MarshalXML(e, start)
+	case xmlSliceValue:
+		return x.MarshalXML(e, start)
+	default:
+		return e.EncodeElement(x, start)
+	}
+}
+
 // mapToXMLBytes converts a map to an XML-friendly byte slice.
 // Takes a map[string]interface{} to encode as XML.
 // Returns the encoded XML bytes or an error if encoding fails.
 // Uses a pooled buffer to reduce memory allocations.
 func (e *XMLEncoder) mapToXMLBytes(m map[string]interface{}) ([]byte, error) {
-	type Entry struct {
-		XMLName xml.Name
-		Value   interface{} `xml:",innerxml"`
-	}
-
-	var entries []Entry
-	for k, v := range m {
-		entries = append(entries, Entry{
-			XMLName: xml.Name{Local: k},
-			Value:   v,
-		})
-	}
-
 	buf := getBuffer()
 	defer putBuffer(buf)
 	enc := xml.NewEncoder(buf)
-	if err := enc.Encode(entries); err != nil {
-		return nil, err
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if err := encodeXMLValue(enc, xml.StartElement{Name: xml.Name{Local: k}}, m[k]); err != nil {
+			return nil, err
+		}
 	}
 	data := make([]byte, buf.Len())
 	copy(data, buf.Bytes())
 	return data, nil
+}
+
+// xmlSystem is the XML representation of System metadata. It avoids the
+// duplicate Duration field that System's custom MarshalXML can emit.
+type xmlSystem struct {
+	App      string `xml:"App"`
+	Server   string `xml:"Server,omitempty"`
+	Version  string `xml:"Version,omitempty"`
+	Build    string `xml:"Build,omitempty"`
+	Play     bool   `xml:"Play,omitempty"`
+	Duration string `xml:"Duration"`
+}
+
+func xmlSystemFrom(sys System) xmlSystem {
+	return xmlSystem{
+		App:      sys.App,
+		Server:   sys.Server,
+		Version:  sys.Version,
+		Build:    sys.Build,
+		Play:     sys.Play,
+		Duration: sys.Duration.String(),
+	}
 }
 
 // marshalResponse encodes a Response struct to XML with proper structure.
@@ -419,71 +543,37 @@ func (e *XMLEncoder) mapToXMLBytes(m map[string]interface{}) ([]byte, error) {
 // Returns the encoded XML bytes with XML header or an error if encoding fails.
 // Uses a pooled buffer to reduce memory allocations.
 func (e *XMLEncoder) marshalResponse(resp Response) ([]byte, error) {
-	type xmlMeta struct {
-		XMLName xml.Name
-		Value   interface{} `xml:",innerxml"`
-	}
-
-	// MetaWrapper nests the system info separately under <meta>
-	type MetaWrapper struct {
-		System    interface{} `xml:"system,omitempty"`
-		OtherMeta []xmlMeta   `xml:",any"`
-	}
-
 	type Alias struct {
-		XMLName xml.Name     `xml:"response"` // root element
-		Status  string       `xml:"status"`
-		Title   string       `xml:"title,omitempty"`
-		Message string       `xml:"message,omitempty"`
-		Tags    []string     `xml:"tags,omitempty"`
-		Info    interface{}  `xml:"info,omitempty"`
-		Data    interface{}  `xml:"data,omitempty"`
-		Meta    *MetaWrapper `xml:"meta,omitempty"`
-		Errors  ErrorList    `xml:"errors,omitempty"`
+		XMLName xml.Name    `xml:"response"` // root element
+		Status  string      `xml:"status"`
+		Title   string      `xml:"title,omitempty"`
+		Message string      `xml:"message,omitempty"`
+		Tags    []string    `xml:"tags,omitempty"`
+		Info    interface{} `xml:"info,omitempty"`
+		Data    interface{} `xml:"data,omitempty"`
+		Meta    interface{} `xml:"meta,omitempty"`
+		Errors  ErrorList   `xml:"errors,omitempty"`
+		Actions []Action    `xml:"actions,omitempty"`
 	}
 
-	// Build the MetaWrapper if there is meta information
-	var metaWrapper *MetaWrapper
-	if resp.Meta != nil && len(resp.Meta) > 0 {
-		mw := &MetaWrapper{}
-
-		// Handle System struct specially in meta
-		if sys, ok := resp.Meta["system"].(System); ok {
-			type XMLSystem struct {
-				App      string `xml:"App"`
-				Server   string `xml:"Server,omitempty"`
-				Version  string `xml:"Version,omitempty"`
-				Build    string `xml:"Build,omitempty"`
-				Play     bool   `xml:"Play,omitempty"`
-				Duration string `xml:"Duration"`
-			}
-			mw.System = XMLSystem{
-				App:      sys.App,
-				Server:   sys.Server,
-				Version:  sys.Version,
-				Build:    sys.Build,
-				Play:     sys.Play,
-				Duration: sys.Duration.String(), // Explicit string conversion
-			}
-			delete(resp.Meta, "system")
+	// Build the meta block on a copy so we never mutate the caller's map, and
+	// render System specially so Duration is a string and no duplicate field
+	// is produced.
+	var meta interface{}
+	if len(resp.Meta) > 0 {
+		metaCopy := make(map[string]interface{}, len(resp.Meta))
+		for k, v := range resp.Meta {
+			metaCopy[k] = v
 		}
-
-		// Process any additional meta fields
-		for key, value := range resp.Meta {
-			if nestedMap, ok := value.(map[string]interface{}); ok {
-				nested := e.mapToXML(nestedMap)
-				mw.OtherMeta = append(mw.OtherMeta, xmlMeta{
-					XMLName: xml.Name{Local: key},
-					Value:   nested,
-				})
-			} else {
-				mw.OtherMeta = append(mw.OtherMeta, xmlMeta{
-					XMLName: xml.Name{Local: key},
-					Value:   value,
-				})
+		switch sys := metaCopy["system"].(type) {
+		case System:
+			metaCopy["system"] = xmlSystemFrom(sys)
+		case *System:
+			if sys != nil {
+				metaCopy["system"] = xmlSystemFrom(*sys)
 			}
 		}
-		metaWrapper = mw
+		meta = xmlMapValue(metaCopy)
 	}
 
 	aux := Alias{
@@ -491,10 +581,11 @@ func (e *XMLEncoder) marshalResponse(resp Response) ([]byte, error) {
 		Title:   resp.Title,
 		Message: resp.Message,
 		Tags:    resp.Tags,
-		Info:    resp.Info,
-		Data:    resp.Data,
-		Meta:    metaWrapper,
+		Info:    xmlFriendly(resp.Info),
+		Data:    xmlFriendly(resp.Data),
+		Meta:    meta,
 		Errors:  resp.Errors,
+		Actions: resp.Actions,
 	}
 
 	buf := getBuffer()
@@ -508,27 +599,6 @@ func (e *XMLEncoder) marshalResponse(resp Response) ([]byte, error) {
 	header := []byte(xml.Header)
 	data = append(header, data...)
 	return data, nil
-}
-
-// mapToXML converts a map to an XML-compatible structure.
-// Takes a map[string]interface{} to transform into XML elements.
-// Returns a structure suitable for XML encoding.
-// Used internally by mapToXMLBytes and marshalResponse.
-func (e *XMLEncoder) mapToXML(m map[string]interface{}) interface{} {
-	type xmlElement struct {
-		XMLName xml.Name
-		Value   interface{} `xml:",innerxml"`
-	}
-
-	elements := make([]xmlElement, 0, len(m))
-	for key, value := range m {
-		if nestedMap, ok := value.(map[string]interface{}); ok {
-			elements = append(elements, xmlElement{XMLName: xml.Name{Local: key}, Value: e.mapToXML(nestedMap)})
-		} else {
-			elements = append(elements, xmlElement{XMLName: xml.Name{Local: key}, Value: value})
-		}
-	}
-	return elements
 }
 
 // Unmarshal decodes XML data into the provided pointer.

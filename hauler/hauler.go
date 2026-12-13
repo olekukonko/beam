@@ -98,10 +98,12 @@ func (r *Hauler) Read(req *http.Request, v interface{}) error {
 	}
 
 	contentType := req.Header.Get("Content-Type")
-	// Remove charset if present
+	// Remove charset if present and normalize case/whitespace so lookups are
+	// consistent with mime.ParseMediaType used by the Renderer helpers.
 	if idx := strings.Index(contentType, ";"); idx > 0 {
 		contentType = contentType[:idx]
 	}
+	contentType = strings.ToLower(strings.TrimSpace(contentType))
 
 	r.mu.RLock()
 	parser, ok := r.registry[contentType]
