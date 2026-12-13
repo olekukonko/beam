@@ -468,6 +468,12 @@ func (r *Renderer) Push(w Writer, d Response) error {
 		return errNoWriter
 	}
 
+	// Records is a top-level collection contract: always an array on the wire.
+	// Direct Response users get the same validation as the Records helper.
+	if d.Records != nil && !isRecordCollection(d.Records) {
+		return fmt.Errorf("%w: got %T", ErrInvalidRecords, d.Records)
+	}
+
 	if nr.generateID.Enabled() && nr.id == Empty {
 		var buf [20]byte
 		n := len(strconv.AppendInt(buf[:0], time.Now().UnixNano(), 10))
@@ -481,6 +487,7 @@ func (r *Renderer) Push(w Writer, d Response) error {
 	resp.Message = d.Message
 	resp.Info = d.Info
 	resp.Data = d.Data
+	resp.Records = d.Records
 	resp.Tags = slices.Concat(nr.tags, d.Tags)
 	resp.Actions = slices.Concat(nr.actions, d.Actions)
 	resp.Errors = d.Errors

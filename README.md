@@ -131,11 +131,18 @@ type Response struct {
     Tags    []string               `json:"tags,omitempty"`
     Info    interface{}            `json:"info,omitempty"`
     Data    interface{}            `json:"data,omitempty"`
+    Records interface{}            `json:"records,omitempty"`
     Meta    map[string]interface{} `json:"meta,omitempty"`
     Errors  ErrorList              `json:"errors,omitempty"`
     Actions []Action               `json:"actions,omitempty"` // For HATEOAS
 }
 ```
+
+The three payload slots have distinct contracts:
+
+- **Info** — supplementary context such as counts or pagination hints.
+- **Data** — the general/composite payload; use it for objects with several datasets, grouped collections, or dashboards.
+- **Records** — a top-level homogeneous collection; always an array on the wire. Use `r.Records(...)` for this slot. Composite shapes (for example `{game, people[], tables[]}`) belong in **Data**, not `Records`.
 
 ## Advanced Error Handling
 

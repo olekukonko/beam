@@ -63,8 +63,11 @@ func (r *Renderer) Info(msg string, info interface{}) error {
 }
 
 // Data sends a successful HTTP response with a message and optional data.
-// The payload is written to the "data" field; use Records for a payload that
-// is specifically a collection of rows/items.
+// The payload is written to the "data" field. Data is the composite/arbitrary
+// slot: use it for objects containing multiple datasets, grouped collections,
+// dashboards, or any shape that is not a single top-level collection. Use
+// Records only when the whole payload is a top-level collection; Records writes
+// to "records", never to "info" or "data".
 // Returns an error if the writer is nil or sending the response fails.
 func (r *Renderer) Data(msg string, data interface{}) error {
 	if r.writer == nil {
@@ -77,26 +80,75 @@ func (r *Renderer) Data(msg string, data interface{}) error {
 	})
 }
 
-// Records sends a successful HTTP response whose payload is a collection of
-// records. It is an alias for Data and writes to the same "data" field.
+// Records sends a successful HTTP response with a top-level collection in the
+// "records" field. It is a separate category from Info and Data and never
+// writes to either of those fields.
+//
+// The variadic form supports:
+//
+//	Records(msg)             -> []
+//	Records(msg, v)          -> [v]
+//	Records(msg, v1, v2)     -> [v1, v2]
+//	Records(msg, []T{...})   -> the slice itself (typed slices work)
+//
+// A single slice/array argument is used as the collection; a single non-slice
+// value is treated as one record. With multiple arguments each argument is one
+// record, and slice/array arguments are rejected to prevent accidental nesting.
+// Byte slices are rejected; use Binary or Relay for byte data. Use Data for
+// composite payloads such as {game, people[], tables[]} or grouped collections.
 // Returns an error if the writer is nil or sending the response fails.
-func (r *Renderer) Records(msg string, records interface{}) error {
-	return r.Data(msg, records)
-}
-
-// Response sends a successful HTTP response with a message, optional info, and data.
-// It constructs a Response with StatusSuccessful, the provided message, info, and data.
-// Returns an error if the writer is nil or sending the response fails.
-func (r *Renderer) Response(msg string, info interface{}, data interface{}) error {
+func (r *Renderer) Records(msg string, records ...interface{}) error {
 	if r.writer == nil {
 		return errNoWriter
 	}
-	return r.withDefaultStatus(http.StatusOK).Push(r.writer, Response{
+	normalized, err := normalizeRecords(records)
+	if err != nil {
+		return err
+	}
+	return r.withDefaultStatus(defaultHTTPStatus(StatusSuccessful)).Push(r.writer, Response{
+		Status:  StatusSuccessful,
+		Message: msg,
+		Records: normalized,
+	})
+}
+
+// Response sends a successful HTTP response with a message, optional info, and
+// either one data payload or multiple records.
+//
+// The variadic payload follows an arity rule:
+//   - no payload values: message + info only
+//   - one value: Data = value (the general/composite slot)
+//   - two or more values: Records = values (validated by normalizeRecords)
+//
+// A single slice is one data payload, not records; use Records for an explicit
+// top-level collection, especially when the collection is a typed slice. When
+// multiple values are supplied, nil, byte slices, and nested slice/array
+// arguments are rejected with ErrInvalidRecords.
+// Returns an error if the writer is nil or sending the response fails.
+func (r *Renderer) Response(msg string, info interface{}, data ...interface{}) error {
+	if r.writer == nil {
+		return errNoWriter
+	}
+
+	resp := Response{
 		Status:  StatusSuccessful,
 		Message: msg,
 		Info:    info,
-		Data:    data,
-	})
+	}
+	switch len(data) {
+	case 0:
+		// Message + info only.
+	case 1:
+		resp.Data = data[0]
+	default:
+		records, err := normalizeRecords(data)
+		if err != nil {
+			return err
+		}
+		resp.Records = records
+	}
+
+	return r.withDefaultStatus(defaultHTTPStatus(StatusSuccessful)).Push(r.writer, resp)
 }
 
 // Pending sends a pending HTTP response with a message and optional info data.
@@ -328,17 +380,6 @@ func (r *Renderer) processErrors(isCalledFromFatal bool, errs ...error) (respons
 		}
 	}
 	return
-}
-
-// isFormatFlag reports whether b is a printf flag/width/precision byte
-// (e.g. '#', '+', '-', ' ', '0'-'9', '.'). Implemented without allocating a
-// string per byte, unlike strings.ContainsAny(string(b), ...).
-func isFormatFlag(b byte) bool {
-	switch b {
-	case '#', '+', '-', ' ', '.':
-		return true
-	}
-	return b >= '0' && b <= '9'
 }
 
 // formatWithSpecial formats a string with arguments, handling errors specially.

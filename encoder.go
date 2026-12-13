@@ -551,6 +551,7 @@ func (e *XMLEncoder) marshalResponse(resp Response) ([]byte, error) {
 		Tags    []string    `xml:"tags,omitempty"`
 		Info    interface{} `xml:"info,omitempty"`
 		Data    interface{} `xml:"data,omitempty"`
+		Records interface{} `xml:"records,omitempty"`
 		Meta    interface{} `xml:"meta,omitempty"`
 		Errors  ErrorList   `xml:"errors,omitempty"`
 		Actions []Action    `xml:"actions,omitempty"`
@@ -583,6 +584,7 @@ func (e *XMLEncoder) marshalResponse(resp Response) ([]byte, error) {
 		Tags:    resp.Tags,
 		Info:    xmlFriendly(resp.Info),
 		Data:    xmlFriendly(resp.Data),
+		Records: xmlFriendly(resp.Records),
 		Meta:    meta,
 		Errors:  resp.Errors,
 		Actions: resp.Actions,

@@ -136,7 +136,8 @@ func (c CallbackData) Error() error {
 }
 
 // Response is the standard response structure.
-// Contains fields for status, message, data, and errors.
+// Info carries supplementary context, Data carries the composite/arbitrary
+// payload, and Records carries an optional top-level homogeneous collection.
 // Used by Renderer to structure response output.
 type Response struct {
 	Status  string                 `json:"status" xml:"status" msgpack:"status"`
@@ -145,6 +146,7 @@ type Response struct {
 	Tags    []string               `json:"tags,omitempty" xml:"tags,omitempty" msgpack:"tags"`
 	Info    interface{}            `json:"info,omitempty" xml:"info,omitempty" msgpack:"info"`
 	Data    interface{}            `json:"data,omitempty" xml:"data,omitempty" msgpack:"data"`
+	Records interface{}            `json:"records,omitempty" xml:"records,omitempty" msgpack:"records"`
 	Meta    map[string]interface{} `json:"meta,omitempty" xml:"meta,omitempty" msgpack:"meta"`
 	Errors  ErrorList              `json:"errors,omitempty" xml:"errors,omitempty" msgpack:"errors"`
 	Actions []Action               `json:"actions,omitempty" xml:"actions,omitempty" msgpack:"actions"`

@@ -1,7 +1,9 @@
 package beam
 
 import (
+	"fmt"
 	"net/http"
+	"reflect"
 	"runtime"
 	"strings"
 )
@@ -115,4 +117,77 @@ func getCallerInfo() (file string, line int, funcName string) {
 		}
 	}
 	return "unknown", 0, "unknown"
+}
+
+// normalizeRecords turns the variadic Records arguments into the single value
+// stored in Response.Records. The result is always a slice or array.
+func normalizeRecords(records []interface{}) (interface{}, error) {
+	switch len(records) {
+	case 0:
+		return []interface{}{}, nil
+	case 1:
+		v := records[0]
+		if v == nil {
+			return nil, fmt.Errorf("%w: nil is not a record", ErrInvalidRecords)
+		}
+		if isByteCollection(v) {
+			return nil, fmt.Errorf("%w: use Binary or Relay for byte data", ErrInvalidRecords)
+		}
+		if isRecordCollection(v) {
+			rv := reflect.ValueOf(v)
+			if rv.Kind() == reflect.Slice && rv.IsNil() {
+				return []interface{}{}, nil
+			}
+			return v, nil
+		}
+		return []interface{}{v}, nil
+	default:
+		for _, v := range records {
+			if v == nil {
+				return nil, fmt.Errorf("%w: nil is not a record", ErrInvalidRecords)
+			}
+			if isRecordCollection(v) || isByteCollection(v) {
+				return nil, fmt.Errorf("%w: pass a collection as the only argument", ErrInvalidRecords)
+			}
+		}
+		return records, nil
+	}
+}
+
+// isRecordCollection reports whether v is a non-byte slice or array.
+func isRecordCollection(v interface{}) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		return rv.Type().Elem().Kind() != reflect.Uint8
+	default:
+		return false
+	}
+}
+
+// isByteCollection reports whether v is a byte slice or array.
+func isByteCollection(v interface{}) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		return rv.Type().Elem().Kind() == reflect.Uint8
+	default:
+		return false
+	}
+}
+
+// isFormatFlag reports whether b is a printf flag, width, or precision byte
+// (e.g. '#', '+', '-', ' ', '0'-'9', '.').
+func isFormatFlag(b byte) bool {
+	switch b {
+	case '#', '+', '-', ' ', '.':
+		return true
+	}
+	return b >= '0' && b <= '9'
 }
