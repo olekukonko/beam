@@ -103,9 +103,13 @@ var (
 	ErrHidden = errors.New("hidden") // Suppresses error details in responses
 	ErrSkip   = errors.New("skip")   // Bypasses operations without failure
 
-	// ErrInvalidRecords is returned when a records payload is not a top-level
-	// collection (slice or array), or when a byte slice is supplied.
-	ErrInvalidRecords = errors.New("records must be a slice or array")
+	// ErrInvalidCollection is returned when a collections payload is invalid:
+	// fewer than two collections, an empty name, nil data, or a mix of
+	// top-level data and collections.
+	ErrInvalidCollection = errors.New("invalid collection")
+
+	// ErrDuplicateCollection is returned when two collections share a name.
+	ErrDuplicateCollection = errors.New("duplicate collection name")
 )
 
 // responsePool manages a sync.Pool for reusing Response objects.
@@ -198,7 +202,7 @@ func putResponse(r *Response) {
 	r.Message = ""
 	r.Info = EmptyStruct{}
 	r.Data = nil
-	r.Records = nil
+	r.Collections = nil
 	clear(r.Meta)
 	r.Tags = r.Tags[:0]
 	r.Actions = r.Actions[:0]

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 )
 
@@ -66,8 +67,7 @@ func (r *Renderer) Info(msg string, info interface{}) error {
 // The payload is written to the "data" field. Data is the composite/arbitrary
 // slot: use it for objects containing multiple datasets, grouped collections,
 // dashboards, or any shape that is not a single top-level collection. Use
-// Records only when the whole payload is a top-level collection; Records writes
-// to "records", never to "info" or "data".
+// Collection when you need one or more grouped {Name, Info, Data} entries.
 // Returns an error if the writer is nil or sending the response fails.
 func (r *Renderer) Data(msg string, data interface{}) error {
 	if r.writer == nil {
@@ -80,75 +80,108 @@ func (r *Renderer) Data(msg string, data interface{}) error {
 	})
 }
 
-// Records sends a successful HTTP response with a top-level collection in the
-// "records" field. It is a separate category from Info and Data and never
-// writes to either of those fields.
+// Collections sends a successful HTTP response for one or more grouped
+// datasets without shared top-level info.
 //
-// The variadic form supports:
+// Zero collections renders a message-only response so callers that ignore the
+// returned error cannot produce an empty response. One collection is rendered
+// as the top-level single-group shape (info from the collection when present,
+// data from the collection; the name is implicit). Two or more collections are
+// emitted under "collections" and require trimmed, unique names and non-nil
+// slice/array data.
 //
-//	Records(msg)             -> []
-//	Records(msg, v)          -> [v]
-//	Records(msg, v1, v2)     -> [v1, v2]
-//	Records(msg, []T{...})   -> the slice itself (typed slices work)
-//
-// A single slice/array argument is used as the collection; a single non-slice
-// value is treated as one record. With multiple arguments each argument is one
-// record, and slice/array arguments are rejected to prevent accidental nesting.
-// Byte slices are rejected; use Binary or Relay for byte data. Use Data for
-// composite payloads such as {game, people[], tables[]} or grouped collections.
-// Returns an error if the writer is nil or sending the response fails.
-func (r *Renderer) Records(msg string, records ...interface{}) error {
+// Use CollectionsWithInfo when there is shared context for all collections,
+// and Response for a single explicit Info+Data pair.
+// Returns an error if the writer is nil or validation/sending fails.
+func (r *Renderer) Collections(msg string, collections ...Collection) error {
+	return r.collections(msg, nil, collections)
+}
+
+// CollectionsWithInfo is Collections with shared top-level info (for example
+// {game: "whot"}) that applies to all collections. The info argument must not
+// be a Collection; use Collections when there is no shared info.
+func (r *Renderer) CollectionsWithInfo(msg string, info interface{}, collections ...Collection) error {
+	switch info.(type) {
+	case Collection, *Collection, []Collection:
+		return fmt.Errorf("%w: info must not be a Collection; use Collections when there is no shared info", ErrInvalidCollection)
+	}
+	return r.collections(msg, info, collections)
+}
+
+// collections is the shared implementation for Collections and
+// CollectionsWithInfo. Push normalizes the 0/1/2+ cases.
+func (r *Renderer) collections(msg string, info interface{}, collections []Collection) error {
 	if r.writer == nil {
 		return errNoWriter
 	}
-	normalized, err := normalizeRecords(records)
-	if err != nil {
-		return err
+	return r.withDefaultStatus(defaultHTTPStatus(StatusSuccessful)).Push(r.writer, Response{
+		Status:      StatusSuccessful,
+		Message:     msg,
+		Info:        info,
+		Collections: collections,
+	})
+}
+
+// validateCollections enforces the multi-collection contract and returns a copy
+// with trimmed names. It never merges collections. It is only used for 2+.
+func validateCollections(collections []Collection) ([]Collection, error) {
+	if len(collections) < 2 {
+		return nil, fmt.Errorf("%w: at least two collections are required", ErrInvalidCollection)
+	}
+	out := make([]Collection, len(collections))
+	names := make(map[string]struct{}, len(collections))
+	for i, c := range collections {
+		name := strings.TrimSpace(c.Name)
+		if name == "" {
+			return nil, fmt.Errorf("%w: collection %d has an empty name", ErrInvalidCollection, i)
+		}
+		key := strings.ToLower(name)
+		if _, exists := names[key]; exists {
+			return nil, fmt.Errorf("%w: %q", ErrDuplicateCollection, name)
+		}
+		names[key] = struct{}{}
+		if !isCollectionData(c.Data) {
+			return nil, fmt.Errorf("%w: collection %q data must be a non-nil, non-byte slice or array", ErrInvalidCollection, name)
+		}
+		c.Name = name
+		out[i] = c
+	}
+	return out, nil
+}
+
+// isCollectionData reports whether v is a non-nil, non-byte slice or array.
+func isCollectionData(v interface{}) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice:
+		if rv.IsNil() {
+			return false
+		}
+		return rv.Type().Elem().Kind() != reflect.Uint8
+	case reflect.Array:
+		return rv.Type().Elem().Kind() != reflect.Uint8
+	default:
+		return false
+	}
+}
+
+// Response sends a successful HTTP response with a message, optional info, and data.
+// It is the single-group form: Info and Data are written at the top level.
+// Use Collections for multiple grouped {Info, Data} entries.
+// Returns an error if the writer is nil or sending the response fails.
+func (r *Renderer) Response(msg string, info interface{}, data interface{}) error {
+	if r.writer == nil {
+		return errNoWriter
 	}
 	return r.withDefaultStatus(defaultHTTPStatus(StatusSuccessful)).Push(r.writer, Response{
 		Status:  StatusSuccessful,
 		Message: msg,
-		Records: normalized,
-	})
-}
-
-// Response sends a successful HTTP response with a message, optional info, and
-// either one data payload or multiple records.
-//
-// The variadic payload follows an arity rule:
-//   - no payload values: message + info only
-//   - one value: Data = value (the general/composite slot)
-//   - two or more values: Records = values (validated by normalizeRecords)
-//
-// A single slice is one data payload, not records; use Records for an explicit
-// top-level collection, especially when the collection is a typed slice. When
-// multiple values are supplied, nil, byte slices, and nested slice/array
-// arguments are rejected with ErrInvalidRecords.
-// Returns an error if the writer is nil or sending the response fails.
-func (r *Renderer) Response(msg string, info interface{}, data ...interface{}) error {
-	if r.writer == nil {
-		return errNoWriter
-	}
-
-	resp := Response{
-		Status:  StatusSuccessful,
-		Message: msg,
 		Info:    info,
-	}
-	switch len(data) {
-	case 0:
-		// Message + info only.
-	case 1:
-		resp.Data = data[0]
-	default:
-		records, err := normalizeRecords(data)
-		if err != nil {
-			return err
-		}
-		resp.Records = records
-	}
-
-	return r.withDefaultStatus(defaultHTTPStatus(StatusSuccessful)).Push(r.writer, resp)
+		Data:    data,
+	})
 }
 
 // Pending sends a pending HTTP response with a message and optional info data.

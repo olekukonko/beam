@@ -136,20 +136,50 @@ func (c CallbackData) Error() error {
 }
 
 // Response is the standard response structure.
-// Info carries supplementary context, Data carries the composite/arbitrary
-// payload, and Records carries an optional top-level homogeneous collection.
+// Info carries response-level supplementary context, Data carries the
+// composite/arbitrary payload, and Collections carries one or more grouped
+// datasets (each with its own Info and Data).
 // Used by Renderer to structure response output.
 type Response struct {
-	Status  string                 `json:"status" xml:"status" msgpack:"status"`
-	Title   string                 `json:"title,omitempty" xml:"title,omitempty" msgpack:"title"`
-	Message string                 `json:"message,omitempty" xml:"message,omitempty" msgpack:"message"`
-	Tags    []string               `json:"tags,omitempty" xml:"tags,omitempty" msgpack:"tags"`
-	Info    interface{}            `json:"info,omitempty" xml:"info,omitempty" msgpack:"info"`
-	Data    interface{}            `json:"data,omitempty" xml:"data,omitempty" msgpack:"data"`
-	Records interface{}            `json:"records,omitempty" xml:"records,omitempty" msgpack:"records"`
-	Meta    map[string]interface{} `json:"meta,omitempty" xml:"meta,omitempty" msgpack:"meta"`
-	Errors  ErrorList              `json:"errors,omitempty" xml:"errors,omitempty" msgpack:"errors"`
-	Actions []Action               `json:"actions,omitempty" xml:"actions,omitempty" msgpack:"actions"`
+	Status      string                 `json:"status" xml:"status" msgpack:"status"`
+	Title       string                 `json:"title,omitempty" xml:"title,omitempty" msgpack:"title"`
+	Message     string                 `json:"message,omitempty" xml:"message,omitempty" msgpack:"message"`
+	Tags        []string               `json:"tags,omitempty" xml:"tags,omitempty" msgpack:"tags"`
+	Info        interface{}            `json:"info,omitempty" xml:"info,omitempty" msgpack:"info"`
+	Data        interface{}            `json:"data,omitempty" xml:"data,omitempty" msgpack:"data"`
+	Collections []Collection           `json:"collections,omitempty" xml:"collections,omitempty" msgpack:"collections"`
+	Meta        map[string]interface{} `json:"meta,omitempty" xml:"meta,omitempty" msgpack:"meta"`
+	Errors      ErrorList              `json:"errors,omitempty" xml:"errors,omitempty" msgpack:"errors"`
+	Actions     []Action               `json:"actions,omitempty" xml:"actions,omitempty" msgpack:"actions"`
+}
+
+// Collection is one grouped dataset with its own name, optional info, and
+// non-nil slice/array data. Info typically carries pagination or summary
+// metadata for Data; use an empty slice (not nil) for an empty dataset.
+// For two or more collections the Name is required, trimmed, and unique
+// (case-insensitively); a single collection is rendered at the top level and
+// its Name is implicit.
+// Collections are never merged: each one is emitted as a separate element in
+// the response's "collections" array.
+type Collection struct {
+	Name string      `json:"name,omitempty" xml:"name,omitempty" msgpack:"name,omitempty"`
+	Info interface{} `json:"info,omitempty" xml:"info,omitempty" msgpack:"info,omitempty"`
+	Data interface{} `json:"data,omitempty" xml:"data,omitempty" msgpack:"data,omitempty"`
+}
+
+// MarshalXML implements custom XML marshaling for Collection so map-valued
+// Info and Data fields are normalized through the same helper as Response.Data.
+func (c Collection) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	type xmlCollection struct {
+		Name string      `xml:"name,omitempty"`
+		Info interface{} `xml:"info,omitempty"`
+		Data interface{} `xml:"data,omitempty"`
+	}
+	return e.EncodeElement(xmlCollection{
+		Name: c.Name,
+		Info: xmlFriendly(c.Info),
+		Data: xmlFriendly(c.Data),
+	}, start)
 }
 
 // Action represents a possible next step the client can take

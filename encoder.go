@@ -544,17 +544,17 @@ func xmlSystemFrom(sys System) xmlSystem {
 // Uses a pooled buffer to reduce memory allocations.
 func (e *XMLEncoder) marshalResponse(resp Response) ([]byte, error) {
 	type Alias struct {
-		XMLName xml.Name    `xml:"response"` // root element
-		Status  string      `xml:"status"`
-		Title   string      `xml:"title,omitempty"`
-		Message string      `xml:"message,omitempty"`
-		Tags    []string    `xml:"tags,omitempty"`
-		Info    interface{} `xml:"info,omitempty"`
-		Data    interface{} `xml:"data,omitempty"`
-		Records interface{} `xml:"records,omitempty"`
-		Meta    interface{} `xml:"meta,omitempty"`
-		Errors  ErrorList   `xml:"errors,omitempty"`
-		Actions []Action    `xml:"actions,omitempty"`
+		XMLName     xml.Name     `xml:"response"` // root element
+		Status      string       `xml:"status"`
+		Title       string       `xml:"title,omitempty"`
+		Message     string       `xml:"message,omitempty"`
+		Tags        []string     `xml:"tags,omitempty"`
+		Info        interface{}  `xml:"info,omitempty"`
+		Data        interface{}  `xml:"data,omitempty"`
+		Collections []Collection `xml:"collections,omitempty"`
+		Meta        interface{}  `xml:"meta,omitempty"`
+		Errors      ErrorList    `xml:"errors,omitempty"`
+		Actions     []Action     `xml:"actions,omitempty"`
 	}
 
 	// Build the meta block on a copy so we never mutate the caller's map, and
@@ -578,16 +578,16 @@ func (e *XMLEncoder) marshalResponse(resp Response) ([]byte, error) {
 	}
 
 	aux := Alias{
-		Status:  resp.Status,
-		Title:   resp.Title,
-		Message: resp.Message,
-		Tags:    resp.Tags,
-		Info:    xmlFriendly(resp.Info),
-		Data:    xmlFriendly(resp.Data),
-		Records: xmlFriendly(resp.Records),
-		Meta:    meta,
-		Errors:  resp.Errors,
-		Actions: resp.Actions,
+		Status:      resp.Status,
+		Title:       resp.Title,
+		Message:     resp.Message,
+		Tags:        resp.Tags,
+		Info:        xmlFriendly(resp.Info),
+		Data:        xmlFriendly(resp.Data),
+		Collections: resp.Collections,
+		Meta:        meta,
+		Errors:      resp.Errors,
+		Actions:     resp.Actions,
 	}
 
 	buf := getBuffer()

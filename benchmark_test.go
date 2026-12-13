@@ -170,41 +170,9 @@ func BenchmarkPushJSONParallel(b *testing.B) {
 	})
 }
 
-func BenchmarkRecordsJSON(b *testing.B) {
-	r, w := newBenchRenderer(ContentTypeJSON)
-	records := []benchPayload{
-		{ID: 1, Name: "alice", Active: true},
-		{ID: 2, Name: "bob", Active: false},
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		clear(w.header)
-		if err := r.Records("ok", records); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkRecordsJSONVariadic(b *testing.B) {
-	r, w := newBenchRenderer(ContentTypeJSON)
-	a := benchPayload{ID: 1, Name: "alice", Active: true}
-	c := benchPayload{ID: 2, Name: "bob", Active: false}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		clear(w.header)
-		if err := r.Records("ok", a, c); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkDataJSONSlice(b *testing.B) {
 	r, w := newBenchRenderer(ContentTypeJSON)
-	records := []benchPayload{
+	payload := []benchPayload{
 		{ID: 1, Name: "alice", Active: true},
 		{ID: 2, Name: "bob", Active: false},
 	}
@@ -213,7 +181,35 @@ func BenchmarkDataJSONSlice(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		clear(w.header)
-		if err := r.Data("ok", records); err != nil {
+		if err := r.Data("ok", payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCollectionsJSON(b *testing.B) {
+	r, w := newBenchRenderer(ContentTypeJSON)
+	collections := []Collection{
+		{
+			Name: "games",
+			Info: map[string]int{"total": 2},
+			Data: []benchPayload{
+				{ID: 1, Name: "alice", Active: true},
+				{ID: 2, Name: "bob", Active: false},
+			},
+		},
+		{
+			Name: "people",
+			Info: map[string]int{"total": 1},
+			Data: []benchPayload{{ID: 3, Name: "carol", Active: true}},
+		},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		clear(w.header)
+		if err := r.Collections("ok", collections...); err != nil {
 			b.Fatal(err)
 		}
 	}

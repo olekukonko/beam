@@ -468,10 +468,33 @@ func (r *Renderer) Push(w Writer, d Response) error {
 		return errNoWriter
 	}
 
-	// Records is a top-level collection contract: always an array on the wire.
-	// Direct Response users get the same validation as the Records helper.
-	if d.Records != nil && !isRecordCollection(d.Records) {
-		return fmt.Errorf("%w: got %T", ErrInvalidRecords, d.Records)
+	respInfo := d.Info
+	respData := d.Data
+	var collections []Collection
+	switch len(d.Collections) {
+	case 0:
+		// Message/info-only response; no collections.
+	case 1:
+		if d.Data != nil {
+			return fmt.Errorf("%w: data and collections are mutually exclusive", ErrInvalidCollection)
+		}
+		c := d.Collections[0]
+		if !isCollectionData(c.Data) {
+			return fmt.Errorf("%w: collection data must be a non-nil, non-byte slice or array", ErrInvalidCollection)
+		}
+		if respInfo == nil {
+			respInfo = c.Info
+		}
+		respData = c.Data
+	default:
+		if d.Data != nil {
+			return fmt.Errorf("%w: data and collections are mutually exclusive", ErrInvalidCollection)
+		}
+		normalized, err := validateCollections(d.Collections)
+		if err != nil {
+			return err
+		}
+		collections = normalized
 	}
 
 	if nr.generateID.Enabled() && nr.id == Empty {
@@ -485,9 +508,9 @@ func (r *Renderer) Push(w Writer, d Response) error {
 	resp.Status = d.Status
 	resp.Title = d.Title
 	resp.Message = d.Message
-	resp.Info = d.Info
-	resp.Data = d.Data
-	resp.Records = d.Records
+	resp.Info = respInfo
+	resp.Data = respData
+	resp.Collections = collections
 	resp.Tags = slices.Concat(nr.tags, d.Tags)
 	resp.Actions = slices.Concat(nr.actions, d.Actions)
 	resp.Errors = d.Errors

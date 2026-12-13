@@ -125,24 +125,41 @@ Beam uses a consistent `Response` struct for all structured outputs, ensuring yo
 
 ```go
 type Response struct {
-    Status  string                 `json:"status"`
-    Title   string                 `json:"title,omitempty"`
-    Message string                 `json:"message,omitempty"`
-    Tags    []string               `json:"tags,omitempty"`
-    Info    interface{}            `json:"info,omitempty"`
-    Data    interface{}            `json:"data,omitempty"`
-    Records interface{}            `json:"records,omitempty"`
-    Meta    map[string]interface{} `json:"meta,omitempty"`
-    Errors  ErrorList              `json:"errors,omitempty"`
-    Actions []Action               `json:"actions,omitempty"` // For HATEOAS
+    Status      string                 `json:"status"`
+    Title       string                 `json:"title,omitempty"`
+    Message     string                 `json:"message,omitempty"`
+    Tags        []string               `json:"tags,omitempty"`
+    Info        interface{}            `json:"info,omitempty"`
+    Data        interface{}            `json:"data,omitempty"`
+    Collections []Collection           `json:"collections,omitempty"`
+    Meta        map[string]interface{} `json:"meta,omitempty"`
+    Errors      ErrorList              `json:"errors,omitempty"`
+    Actions     []Action               `json:"actions,omitempty"` // For HATEOAS
 }
 ```
 
-The three payload slots have distinct contracts:
+The payload slots have distinct contracts:
 
-- **Info** — supplementary context such as counts or pagination hints.
+- **Info** — response-level supplementary context such as counts or pagination hints. With collections, it is shared context such as `{game: "whot"}`.
 - **Data** — the general/composite payload; use it for objects with several datasets, grouped collections, or dashboards.
-- **Records** — a top-level homogeneous collection; always an array on the wire. Use `r.Records(...)` for this slot. Composite shapes (for example `{game, people[], tables[]}`) belong in **Data**, not `Records`.
+- **Collections** — grouped datasets. Each `Collection` has a `Name`, an optional `Info` summary (for example pagination), and non-nil slice/array `Data`. Collections are preserved separately and are never merged.
+
+```go
+// Shared context plus multiple collections:
+r.CollectionsWithInfo("online", map[string]string{"game": "whot"},
+    beam.Collection{Name: "people",    Info: map[string]int{"total": 20}, Data: people},
+    beam.Collection{Name: "tables",    Info: map[string]int{"total": 5},  Data: tables},
+    beam.Collection{Name: "following", Info: map[string]int{"total": 5},  Data: following},
+)
+
+// Or no shared context:
+r.Collections("online",
+    beam.Collection{Name: "people", Info: map[string]int{"total": 20}, Data: people},
+    beam.Collection{Name: "tables", Info: map[string]int{"total": 5},  Data: tables},
+)
+```
+
+For two or more collections, names are required, trimmed, unique case-insensitively, and each `Data` must be a non-nil, non-byte slice or array. A single collection is rendered as the top-level `info` + `data` shape (its name is implicit); zero collections renders a message-only response. A single explicit `Info` + `Data` pair uses `r.Response(...)`; a single arbitrary payload uses `r.Data(...)`. Top-level `data` and `collections` are mutually exclusive.
 
 ## Advanced Error Handling
 
