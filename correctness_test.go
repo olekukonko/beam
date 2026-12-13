@@ -231,23 +231,199 @@ func TestXMLResponseShapes(t *testing.T) {
 	})
 }
 
-// TestRecordsAlias verifies that Records is a semantic alias for Data and does
-// not introduce a separate "records" wire field.
-func TestRecordsAlias(t *testing.T) {
+// testRecord is a typed record used to verify that typed slices work without
+// conversion to []interface{}.
+type testRecord struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+// TestRecordsVariadicForms verifies the exact records normalization rules.
+func TestRecordsVariadicForms(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*Renderer) error
+		want int
+	}{
+		{"empty", func(r *Renderer) error { return r.Records("ok") }, 0},
+		{"single record", func(r *Renderer) error { return r.Records("ok", testRecord{ID: 1, Name: "a"}) }, 1},
+		{"multiple records", func(r *Renderer) error {
+			return r.Records("ok", testRecord{ID: 1, Name: "a"}, testRecord{ID: 2, Name: "b"})
+		}, 2},
+		{"typed slice", func(r *Renderer) error {
+			return r.Records("ok", []testRecord{{ID: 1, Name: "a"}, {ID: 2, Name: "b"}})
+		}, 2},
+		{"single map", func(r *Renderer) error {
+			return r.Records("ok", map[string]interface{}{"id": 1})
+		}, 1},
+		{"single scalar", func(r *Renderer) error { return r.Records("ok", "x") }, 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			r := NewRenderer(Setting{Name: "t"}).WithWriter(rec)
+			if err := tc.call(r); err != nil {
+				t.Fatalf("records call failed: %v", err)
+			}
+
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			recordsRaw, ok := raw["records"]
+			if !ok {
+				t.Fatalf("missing records field: %s", rec.Body.String())
+			}
+			if _, ok := raw["data"]; ok {
+				t.Fatalf("records unexpectedly wrote data: %s", rec.Body.String())
+			}
+			if _, ok := raw["info"]; ok {
+				t.Fatalf("records unexpectedly wrote info: %s", rec.Body.String())
+			}
+
+			var items []json.RawMessage
+			if err := json.Unmarshal(recordsRaw, &items); err != nil {
+				t.Fatalf("records is not an array: %v (%s)", err, recordsRaw)
+			}
+			if len(items) != tc.want {
+				t.Fatalf("records length = %d, want %d (%s)", len(items), tc.want, recordsRaw)
+			}
+		})
+	}
+}
+
+// TestRecordsInvalid ensures non-collection inputs are rejected before writing.
+func TestRecordsInvalid(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*Renderer) error
+	}{
+		{"nil", func(r *Renderer) error { return r.Records("ok", nil) }},
+		{"bytes", func(r *Renderer) error { return r.Records("ok", []byte("abc")) }},
+		{"byte array", func(r *Renderer) error { return r.Records("ok", [3]byte{'a', 'b', 'c'}) }},
+		{"multiple slices", func(r *Renderer) error {
+			return r.Records("ok", []testRecord{{ID: 1}}, []testRecord{{ID: 2}})
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			r := NewRenderer(Setting{Name: "t"}).WithWriter(rec)
+			err := tc.call(r)
+			if !errors.Is(err, ErrInvalidRecords) {
+				t.Fatalf("error = %v, want ErrInvalidRecords", err)
+			}
+			if rec.Body.Len() != 0 {
+				t.Fatalf("invalid records wrote a body: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestPushRecordsValidation ensures direct Response use cannot emit a
+// non-array under "records".
+func TestPushRecordsValidation(t *testing.T) {
+	invalid := []interface{}{
+		map[string]interface{}{"id": 1},
+		testRecord{ID: 1},
+		"x",
+		[]byte("abc"),
+	}
+	for _, records := range invalid {
+		rec := httptest.NewRecorder()
+		r := NewRenderer(Setting{Name: "t"}).WithWriter(rec)
+		err := r.Push(rec, Response{Status: StatusSuccessful, Records: records})
+		if !errors.Is(err, ErrInvalidRecords) {
+			t.Fatalf("records %T: error = %v, want ErrInvalidRecords", records, err)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("records %T: invalid records wrote a body: %s", records, rec.Body.String())
+		}
+	}
+}
+
+// TestDataRemainsComposite locks in the distinction: composite payloads with
+// multiple datasets stay under "data" and do not become "records".
+func TestDataRemainsComposite(t *testing.T) {
 	rec := httptest.NewRecorder()
 	r := NewRenderer(Setting{Name: "t"}).WithWriter(rec)
-	if err := r.Records("ok", []map[string]interface{}{{"id": 1}}); err != nil {
-		t.Fatalf("records call failed: %v", err)
+	payload := map[string]interface{}{
+		"game":   "arcade",
+		"people": []testRecord{{ID: 1, Name: "a"}},
+		"tables": []string{"t1", "t2"},
 	}
+	if err := r.Data("online", payload); err != nil {
+		t.Fatalf("data call failed: %v", err)
+	}
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if _, ok := raw["records"]; ok {
+		t.Fatalf("composite data unexpectedly wrote records: %s", rec.Body.String())
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(raw["data"], &data); err != nil {
+		t.Fatalf("data is not an object: %v", err)
+	}
+	if _, ok := data["people"]; !ok {
+		t.Fatalf("people missing from composite data: %s", raw["data"])
+	}
+	if _, ok := data["tables"]; !ok {
+		t.Fatalf("tables missing from composite data: %s", raw["data"])
+	}
+}
+
+// TestRecordsAndDataTogether verifies both slots can coexist in one response.
+func TestRecordsAndDataTogether(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := NewRenderer(Setting{Name: "t"}).WithWriter(rec)
+	err := r.Push(rec, Response{
+		Status:  StatusSuccessful,
+		Data:    map[string]interface{}{"game": "arcade"},
+		Records: []testRecord{{ID: 1, Name: "a"}},
+	})
+	if err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	if _, ok := raw["data"]; !ok {
-		t.Fatalf("missing data field: %s", rec.Body.String())
+		t.Fatalf("missing data: %s", rec.Body.String())
 	}
-	if _, ok := raw["records"]; ok {
-		t.Fatalf("unexpected records field: %s", rec.Body.String())
+	if _, ok := raw["records"]; !ok {
+		t.Fatalf("missing records: %s", rec.Body.String())
+	}
+}
+
+// TestRecordsXML ensures records participate in XML output as well.
+func TestRecordsXML(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := NewRenderer(Setting{Name: "t", ContentType: ContentTypeXML}).WithWriter(rec)
+	if err := r.Records("ok", []testRecord{{ID: 1, Name: "a"}}); err != nil {
+		t.Fatalf("records call failed: %v", err)
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, "<records>") || !strings.Contains(out, "<ID>1</ID>") {
+		t.Fatalf("records missing from XML: %s", out)
+	}
+}
+
+// TestRecordsRespectsExplicitStatus ensures the new helper follows WithStatus.
+func TestRecordsRespectsExplicitStatus(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := NewRenderer(Setting{Name: "t"}).WithWriter(rec).WithStatus(http.StatusCreated)
+	if err := r.Records("ok", []testRecord{{ID: 1}}); err != nil {
+		t.Fatalf("records call failed: %v", err)
+	}
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
 	}
 }
 
@@ -465,5 +641,127 @@ func TestCallbackMetadata(t *testing.T) {
 	}
 	if len(got.Tags) != 2 || got.Tags[0] != "alpha" || got.Tags[1] != "beta" {
 		t.Fatalf("callback tags = %v, want [alpha beta]", got.Tags)
+	}
+}
+
+// TestResponseArity locks down the Response helper's payload dispatch rule.
+func TestResponseArity(t *testing.T) {
+	info := map[string]interface{}{"trace": "abc"}
+	tests := []struct {
+		name        string
+		call        func(*Renderer) error
+		wantData    bool
+		wantRecords int // -1 means the field must be absent
+		wantErr     bool
+	}{
+		{
+			name:        "info only",
+			call:        func(r *Renderer) error { return r.Response("ok", info) },
+			wantRecords: -1,
+		},
+		{
+			name:        "one object",
+			call:        func(r *Renderer) error { return r.Response("ok", info, testRecord{ID: 1, Name: "a"}) },
+			wantData:    true,
+			wantRecords: -1,
+		},
+		{
+			name:        "one slice is data",
+			call:        func(r *Renderer) error { return r.Response("ok", info, []testRecord{{ID: 1, Name: "a"}}) },
+			wantData:    true,
+			wantRecords: -1,
+		},
+		{
+			name: "multiple records",
+			call: func(r *Renderer) error {
+				return r.Response("ok", info, testRecord{ID: 1, Name: "a"}, testRecord{ID: 2, Name: "b"})
+			},
+			wantRecords: 2,
+		},
+		{
+			name: "multiple maps",
+			call: func(r *Renderer) error {
+				return r.Response("ok", info, map[string]interface{}{"id": 1}, map[string]interface{}{"id": 2})
+			},
+			wantRecords: 2,
+		},
+		{
+			name: "multiple with nested slice",
+			call: func(r *Renderer) error {
+				return r.Response("ok", info, []testRecord{{ID: 1}}, testRecord{ID: 2})
+			},
+			wantErr: true,
+		},
+		{
+			name: "multiple with nil",
+			call: func(r *Renderer) error {
+				return r.Response("ok", info, nil, testRecord{ID: 2})
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			r := NewRenderer(Setting{Name: "t"}).WithWriter(rec)
+			err := tc.call(r)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidRecords) {
+					t.Fatalf("error = %v, want ErrInvalidRecords", err)
+				}
+				if rec.Body.Len() != 0 {
+					t.Fatalf("invalid payload wrote a body: %s", rec.Body.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("call failed: %v", err)
+			}
+
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if _, ok := raw["info"]; !ok {
+				t.Fatalf("missing info: %s", rec.Body.String())
+			}
+			if tc.wantData {
+				if _, ok := raw["data"]; !ok {
+					t.Fatalf("missing data: %s", rec.Body.String())
+				}
+			} else if _, ok := raw["data"]; ok {
+				t.Fatalf("unexpected data: %s", rec.Body.String())
+			}
+			if tc.wantRecords < 0 {
+				if _, ok := raw["records"]; ok {
+					t.Fatalf("unexpected records: %s", rec.Body.String())
+				}
+				return
+			}
+			recordsRaw, ok := raw["records"]
+			if !ok {
+				t.Fatalf("missing records: %s", rec.Body.String())
+			}
+			var items []json.RawMessage
+			if err := json.Unmarshal(recordsRaw, &items); err != nil {
+				t.Fatalf("records is not an array: %v", err)
+			}
+			if len(items) != tc.wantRecords {
+				t.Fatalf("records length = %d, want %d", len(items), tc.wantRecords)
+			}
+		})
+	}
+}
+
+// TestResponseArityRespectsStatus ensures the variadic form keeps WithStatus.
+func TestResponseArityRespectsStatus(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := NewRenderer(Setting{Name: "t"}).WithWriter(rec).WithStatus(http.StatusCreated)
+	if err := r.Response("ok", nil, testRecord{ID: 1}, testRecord{ID: 2}); err != nil {
+		t.Fatalf("response call failed: %v", err)
+	}
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
 	}
 }
